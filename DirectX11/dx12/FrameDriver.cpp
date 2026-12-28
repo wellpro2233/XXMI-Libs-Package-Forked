@@ -579,8 +579,10 @@ void FrameReloadConfig()
 	// Vulkan's pipeline filters also retain expressions from the previous command lists.
 	Dx12DrawPathConfigReloaded();
 	VkModsConfigReloaded();
-	if (!ShimNative())
+	if (!ShimNative()) {
+		Dx12ShimResetQueueOrdering();
 		Dx12WatchDevice(dx12_shim->device);
+	}
 }
 
 // HackerSwapChain::RunFrameActions without what needs a D3D11 swap chain:

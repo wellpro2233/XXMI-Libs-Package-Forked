@@ -116,6 +116,12 @@ struct ForeignQueue {
 	UINT unordered_until = 0;
 	UINT unordered_frames = 0;
 	UINT ordered_since = 0;
+	UINT unordered_fail_frame = 0;
+	bool unordered_fail_seen = false;
+	UINT clean_frames = 0;
+	UINT clean_frame = 0;
+	UINT unordered_log_frame = 0;
+	bool unordered_log_seen = false;
 };
 static std::vector<ForeignQueue*> foreign_queues;
 static ForeignQueue* foreign_queue(ID3D12CommandQueue *queue);
@@ -1465,6 +1471,8 @@ const UINT64 GAME_UPLOAD_BLOCK_SIZE = 1 << 20;
 // could not be made to wait for them. Each time again it is twice as long,
 // unless the queue could wait for this many times as long as the last time.
 const UINT UNORDERED_FRAMES = 30;
+const UINT UNORDERED_MAX_FRAMES = 300;
+const UINT UNORDERED_CLEAN_FRAMES = 4;
 const UINT UNORDERED_FORGET_TIMES = 4;
 const ULONGLONG FOREIGN_SIGNAL_RETRY_MS = 100;
 
@@ -1587,11 +1595,19 @@ void Dx12ShimPinsExecuted(ID3D12CommandQueue *queue, std::vector<IUnknown*> *pin
 		}
 		end_game_uses(first, &GameUses::pending);
 		if (!signal_foreign_queue(foreign)) {
+			const UINT frame = dx12_frame;
+			foreign->unordered_fail_frame = frame;
+			foreign->unordered_fail_seen = true;
+			foreign->clean_frames = 0;
 			if (!foreign->unordered) {
 				foreign->unordered_frames = UNORDERED_FRAMES;
 				set_queue_unordered(foreign, true, "the queue could not signal a fence for its pins");
+				foreign->unordered_log_frame = frame;
+				foreign->unordered_log_seen = true;
 			}
-			foreign->unordered_until = dx12_frame + foreign->unordered_frames;
+			if (!foreign->unordered_frames)
+				foreign->unordered_frames = UNORDERED_FRAMES;
+			foreign->unordered_until = frame + foreign->unordered_frames;
 		}
 	}
 	pins->clear();
@@ -1625,18 +1641,51 @@ static void set_queue_unordered(ForeignQueue *foreign, bool unordered, const cha
 	}
 	have_unordered_queues = !unordered_queues.empty();
 	ReleaseSRWLockExclusive(&unordered_queues_lock);
+	const UINT frame = dx12_frame;
 	foreign->unordered = unordered;
+	if (!unordered) {
+		foreign->unordered_fail_seen = false;
+		foreign->unordered_fail_frame = 0;
+		foreign->clean_frames = 0;
+		foreign->clean_frame = 0;
+		foreign->unordered_log_seen = false;
+		foreign->unordered_log_frame = 0;
+		foreign->ordered_since = frame;
+	}
 	dx12_draw_generation++;
 	if (foreign->gone.load())
 		return;
 	if (unordered) {
-		Dx12LogInfo("*** ID3D12CommandQueue %p cannot safely use mod resources for at least %u frames: %s\n",
-			foreign->queue, foreign->unordered_frames, why);
 		Dx12DumpNote("*** Frame %u: ID3D12CommandQueue %p cannot safely use mod resources for at least %u frames: %s\n",
-			dx12_frame, foreign->queue, foreign->unordered_frames, why);
+			frame, foreign->queue, foreign->unordered_frames, (why && why[0]) ? why : "unknown reason");
 	} else {
-		Dx12LogInfo("ID3D12CommandQueue %p can be made to wait for the mods again\n", foreign->queue);
+		Dx12DumpNote("Frame %u: ID3D12CommandQueue %p can be made to wait for the mods again\n",
+			frame, foreign->queue);
 	}
+}
+
+void Dx12ShimResetQueueOrdering()
+{
+	if (ShimNative() || !dx12_shim)
+		return;
+	Dx12ShimLock();
+	const UINT frame = dx12_frame;
+	for (ForeignQueue *foreign : foreign_queues) {
+		if (foreign->gone.load() || !foreign->unsignalled.empty())
+			continue;
+		foreign->unordered_frames = foreign->unordered ? UNORDERED_FRAMES : 0;
+		foreign->unordered_until = frame;
+		foreign->ordered_since = frame;
+		if (foreign->unordered_fail_frame != frame) {
+			foreign->unordered_fail_seen = false;
+			foreign->unordered_fail_frame = 0;
+		}
+		foreign->clean_frames = 0;
+		foreign->clean_frame = 0;
+		foreign->unordered_log_seen = false;
+		foreign->unordered_log_frame = 0;
+	}
+	Dx12ShimUnlock();
 }
 
 void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods)
@@ -1649,11 +1698,16 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 
 	Dx12ShimLock();
 	if (dx12_shim && queue != shim.queue) {
+		const UINT frame = dx12_frame;
 		foreign = foreign_queue(queue);
-		if (!signal_foreign_queue(foreign)) {
+		const bool signal_ok = signal_foreign_queue(foreign);
+		if (!signal_ok) {
 			ordered = false;
 			strcpy_s(why, "the queue could not signal a fence for its pins");
 		}
+		const bool past_cooldown = foreign->unordered && (int)(frame - foreign->unordered_until) >= 0;
+		const bool log_retry = past_cooldown
+			&& (!foreign->unordered_log_seen || frame - foreign->unordered_log_frame >= UNORDERED_MAX_FRAMES);
 		// Nothing was recorded since for a value not signalled yet
 		needed = needed ? min(needed, fence_signalled) : fence_signalled;
 		if (ordered && foreign->waited < needed && fence->GetCompletedValue() < needed) {
@@ -1661,7 +1715,7 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 			// yet to be handed, and would then never get to it
 			if (last_shim_signal < needed)
 				signal_shim_queue(fence_signalled);
-			if (!Dx12QueueCanWait(queue, fence, needed, foreign->unordered ? NULL : why, sizeof(why))) {
+			if (!Dx12QueueCanWait(queue, fence, needed, (!foreign->unordered || log_retry) ? why : NULL, sizeof(why))) {
 				ordered = false;
 			} else if (uses_mods) {
 				HRESULT hr = Dx12QueueWait(queue, fence, needed);
@@ -1677,20 +1731,44 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 		}
 
 		if (!ordered) {
+			foreign->unordered_fail_frame = frame;
+			foreign->unordered_fail_seen = true;
+			foreign->clean_frames = 0;
 			if (uses_mods)
 				InterlockedIncrement64(&dx12_stats.queue_waits_skipped);
-			if (!foreign->unordered) {
+			const bool entering = !foreign->unordered;
+			if (entering) {
 				if (!foreign->unordered_frames
-				    || dx12_frame - foreign->ordered_since >= foreign->unordered_frames * UNORDERED_FORGET_TIMES)
+				    || frame - foreign->ordered_since >= foreign->unordered_frames * UNORDERED_FORGET_TIMES)
 					foreign->unordered_frames = UNORDERED_FRAMES;
 				else
-					foreign->unordered_frames = min(foreign->unordered_frames * 2, 1u << 20);
+					foreign->unordered_frames = min(foreign->unordered_frames * 2, UNORDERED_MAX_FRAMES);
 				set_queue_unordered(foreign, true, why);
+				foreign->unordered_log_frame = frame;
+				foreign->unordered_log_seen = true;
+			} else if (log_retry) {
+				foreign->unordered_log_frame = frame;
+				foreign->unordered_log_seen = true;
+				Dx12DumpNote("*** Frame %u: ID3D12CommandQueue %p still cannot wait for mods: %s\n",
+					frame, foreign->queue, why[0] ? why : "unknown reason");
 			}
-			foreign->unordered_until = dx12_frame + foreign->unordered_frames;
-		} else if (foreign->unordered && (int)(dx12_frame - foreign->unordered_until) >= 0) {
-			set_queue_unordered(foreign, false);
-			foreign->ordered_since = dx12_frame;
+			if (entering || uses_mods || !signal_ok) {
+				if (!foreign->unordered_frames)
+					foreign->unordered_frames = UNORDERED_FRAMES;
+				foreign->unordered_until = frame + foreign->unordered_frames;
+			}
+		} else if (past_cooldown) {
+			if (!foreign->unordered_fail_seen || foreign->unordered_fail_frame != frame) {
+				foreign->unordered_fail_seen = false;
+				if (!foreign->clean_frames || foreign->clean_frame != frame) {
+					foreign->clean_frame = frame;
+					foreign->clean_frames++;
+				}
+				if (foreign->clean_frames >= UNORDERED_CLEAN_FRAMES) {
+					set_queue_unordered(foreign, false);
+					foreign->ordered_since = frame;
+				}
+			}
 		}
 	}
 	Dx12ShimUnlock();

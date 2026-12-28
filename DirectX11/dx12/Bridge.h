@@ -276,6 +276,7 @@ bool Dx12ShimPin(Dx12GraphicsCommandList *list, IUnknown *object);
 // after as it still could not wait.
 void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods);
 bool Dx12ShimQueueUnordered(ID3D12CommandQueue *queue);
+void Dx12ShimResetQueueOrdering();
 // For the queue proxy, after it has handed lists to the queue: pins is what
 // the lists use, referenced once for this execution, and first the pins of
 // the lists executed for the first time since they were recorded
